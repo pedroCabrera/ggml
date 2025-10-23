@@ -81,6 +81,84 @@ static __global__ void upscale_f32_bilinear(const float * x, float * dst,
     dst[index] = result;
 }
 
+// Bicubic interpolation (Keys' cubic convolution). Parameter a = -0.75 to match PIL/torch.
+__device__ __forceinline__ float cubic_weight(float a, float x) {
+    x = fabsf(x);
+    float x2 = x * x;
+    float x3 = x2 * x;
+    if (x <= 1.0f) {
+        return (a + 2.0f) * x3 - (a + 3.0f) * x2 + 1.0f;
+    } else if (x < 2.0f) {
+        return a * x3 - 5.0f * a * x2 + 8.0f * a * x - 4.0f * a;
+    } else {
+        return 0.0f;
+    }
+}
+
+static __global__ void upscale_f32_bicubic(const float * x, float * dst,
+        const int nb00, const int nb01, const int nb02, const int nb03,
+        const int ne00_src, const int ne01_src,
+        const int ne10_dst, const int ne11_dst, const int ne12_dst, const int ne13_dst,
+        const float sf0, const float sf1, const float sf2, const float sf3,
+        const float pixel_offset) {
+    const int64_t index              = threadIdx.x + blockIdx.x * blockDim.x;
+    const int64_t dst_total_elements = ne10_dst * ne11_dst * ne12_dst * ne13_dst;
+
+    if (index >= dst_total_elements) {
+        return;
+    }
+
+    const int i10_dst = index % ne10_dst;
+    const int i11_dst = (index / ne10_dst) % ne11_dst;
+    const int i12_dst = (index / (ne10_dst * ne11_dst)) % ne12_dst;
+    const int i13_dst = index / (ne10_dst * ne11_dst * ne12_dst);
+
+    const int i02_src = (int)(i12_dst / sf2);
+    const int i03_src = (int)(i13_dst / sf3);
+
+    const float y_src_f = ((float)i11_dst + pixel_offset) / sf1 - pixel_offset;
+    const float x_src_f = ((float)i10_dst + pixel_offset) / sf0 - pixel_offset;
+
+    int y0 = (int)floorf(y_src_f);
+    int x0 = (int)floorf(x_src_f);
+
+    float wy[4];
+    float wx[4];
+    const float dy = y_src_f - (float)y0;
+    const float dx = x_src_f - (float)x0;
+    // Keys' a parameter
+    const float a = -0.75f;
+    // weights for distances -1, 0, 1, 2 relative to floor
+    wy[0] = cubic_weight(a, 1.0f + (1.0f - dy)); // y0-1 -> distance = 1-dy
+    wy[1] = cubic_weight(a, (0.0f + (1.0f - dy))); // y0   -> distance = dy
+    wy[2] = cubic_weight(a, (1.0f - (1.0f - dy))); // y0+1 -> distance = 1-dy -> same as above? compute directly
+    wy[0] = cubic_weight(a, 1.0f + (1.0f - dy));
+    wy[1] = cubic_weight(a, (dy));
+    wy[2] = cubic_weight(a, (1.0f - dy));
+    wy[3] = cubic_weight(a, (2.0f - dy));
+
+    wx[0] = cubic_weight(a, 1.0f + (1.0f - dx));
+    wx[1] = cubic_weight(a, (dx));
+    wx[2] = cubic_weight(a, (1.0f - dx));
+    wx[3] = cubic_weight(a, (2.0f - dx));
+
+    float result = 0.0f;
+    for (int m = 0; m < 4; ++m) {
+        int yy = y0 + (m - 1);
+        yy = max(0, min(yy, ne01_src - 1));
+        float row_sum = 0.0f;
+        for (int n = 0; n < 4; ++n) {
+            int xx = x0 + (n - 1);
+            xx = max(0, min(xx, ne00_src - 1));
+            const float * p = (const float *)((const char *)x + (int64_t)xx * nb00 + (int64_t)yy * nb01 + (int64_t)i02_src * nb02 + (int64_t)i03_src * nb03);
+            row_sum += (*p) * wx[n];
+        }
+        result += row_sum * wy[m];
+    }
+
+    dst[index] = result;
+}
+
 static void upscale_f32_cuda(const float * x, float * dst,
         const int nb00, const int nb01, const int nb02, const int nb03,
         const int ne10, const int ne11, const int ne12, const int ne13,
@@ -133,5 +211,18 @@ void ggml_cuda_op_upscale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         upscale_f32_bilinear_cuda(src0_d, dst_d, src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
                                  src0->ne[0], src0->ne[1], dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
                                  sf0, sf1, sf2, sf3, pixel_offset, stream);
+    } else if (mode == GGML_SCALE_MODE_BICUBIC) {
+        float pixel_offset = 0.5f;
+        if (mode_flags & GGML_SCALE_FLAG_ALIGN_CORNERS) {
+            sf0          = (float)(dst->ne[0] - 1) / (src0->ne[0] - 1);
+            sf1          = (float)(dst->ne[1] - 1) / (src0->ne[1] - 1);
+            pixel_offset = 0.0f;
+        }
+        const int64_t dst_size   = dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
+        const int64_t num_blocks = (dst_size + CUDA_UPSCALE_BLOCK_SIZE - 1) / CUDA_UPSCALE_BLOCK_SIZE;
+        upscale_f32_bicubic<<<num_blocks, CUDA_UPSCALE_BLOCK_SIZE,0,stream>>>(src0_d, dst_d,
+            src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+            src0->ne[0], src0->ne[1], dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+            sf0, sf1, sf2, sf3, pixel_offset);
     }
 }
